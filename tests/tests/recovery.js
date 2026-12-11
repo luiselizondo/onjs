@@ -324,3 +324,133 @@ describe('Consumer recovery', function () {
     expect(recoveryFailure[1]).to.have.property('message', 'retry boom')
   })
 })
+
+describe('Dispatcher registration', function () {
+  this.timeout(10000)
+
+  const config = {
+    mq: {
+      exchange_name: 'onjs_test',
+      delayed_exchange_name: 'onjs_test_delayed',
+      url: 'amqp://guest:guest@localhost:5672/',
+      connectMaxAttempts: 1,
+      delayMS: 10,
+    },
+  }
+
+  function flush () {
+    return new Promise((resolve) => setTimeout(resolve, 0))
+  }
+
+  // Real EventEmitters stand in for the rabbitmq-lib Queue and Topic, so the
+  // listeners attached by On can be counted and driven by the test
+  function createStubbedOn () {
+    const onInstance = new On(Object.assign({}, config, { reconnectOnClose: true }))
+    const channels = []
+
+    onInstance.logger = {
+      info: function () {},
+      error: function () {},
+    }
+
+    onInstance.mqInstance.connect = async function () {
+      return {}
+    }
+
+    onInstance.mqInstance.createChannel = async function () {
+      const channel = new EventEmitter()
+      channels.push(channel)
+      return channel
+    }
+
+    const queueInstance = new EventEmitter()
+    queueInstance.setChannel = function () {}
+    queueInstance.listen = async function () {}
+    queueInstance.listenManual = async function () {}
+    onInstance.queueInstance = queueInstance
+
+    const topicInstance = new EventEmitter()
+    topicInstance.setChannel = function () {}
+    topicInstance.listen = async function () {}
+    onInstance.topicInstance = topicInstance
+
+    return { onInstance: onInstance, channels: channels }
+  }
+
+  async function loseChannelAndRecover (stubs) {
+    // channel-only loss: the connection survived, listeners are restored
+    // directly through _startEventListeners
+    stubs.onInstance.mqInstance.isConnected = true
+    stubs.channels[stubs.channels.length - 1].emit('close')
+    await flush()
+    await flush()
+    await flush()
+  }
+
+  it('Should run a queue task once per message after a recovery', async function () {
+    const stubs = createStubbedOn()
+    let executions = 0
+
+    stubs.onInstance.taskReceived('dispatchQueue').andProcess(function () {
+      executions++
+    })
+
+    await stubs.onInstance.init()
+    await loseChannelAndRecover(stubs)
+
+    expect(stubs.onInstance.queueInstance.listenerCount('queueEventReceived')).to.equal(1)
+
+    stubs.onInstance.queueInstance.emit('queueEventReceived', {
+      name: 'dispatchQueue',
+      type: 'queue',
+      data: {},
+    })
+    await flush()
+
+    expect(executions).to.equal(1)
+  })
+
+  it('Should run a topic event once per message after a recovery', async function () {
+    const stubs = createStubbedOn()
+    let executions = 0
+
+    stubs.onInstance.broadcastReceived('dispatchTopic').do(function () {
+      executions++
+    })
+
+    await stubs.onInstance.init()
+    await loseChannelAndRecover(stubs)
+
+    expect(stubs.onInstance.topicInstance.listenerCount('topicEventReceived')).to.equal(1)
+
+    stubs.onInstance.topicInstance.emit('topicEventReceived', {
+      name: 'dispatchTopic',
+      data: {},
+    })
+    await flush()
+
+    expect(executions).to.equal(1)
+  })
+
+  it('Should run a delayed task when no regular queue task is registered', async function () {
+    const stubs = createStubbedOn()
+    let executions = 0
+
+    stubs.onInstance
+      .taskReceived('onlyDelayedQueue', { isDelayed: true })
+      .andProcess(function () {
+        executions++
+      })
+
+    await stubs.onInstance.init()
+
+    stubs.onInstance.queueInstance.emit('queueEventReceived', {
+      name: 'onlyDelayedQueue',
+      type: 'queue',
+      data: {},
+    })
+    await flush()
+
+    expect(executions).to.equal(1)
+  })
+})
